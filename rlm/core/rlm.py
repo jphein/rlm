@@ -1,7 +1,8 @@
 import time
+import warnings
 from collections.abc import Callable
-from contextlib import contextmanager
-from typing import Any
+from contextlib import contextmanager, nullcontext
+from typing import TYPE_CHECKING, Any, cast
 
 from rlm.clients import BaseLM, get_client
 from rlm.core.lm_handler import LMHandler
@@ -33,9 +34,15 @@ from rlm.utils.prompts import (
     QueryMetadata,
     build_rlm_system_prompt,
     build_user_prompt,
+    format_rlm_query,
 )
 from rlm.utils.rlm_utils import filter_sensitive_keys
 from rlm.utils.token_utils import count_tokens, get_context_limit
+
+if TYPE_CHECKING:
+    from spec_ptc import StreamTurn
+
+    from rlm.environments.speculative_repl import SpeculativeLocalREPL
 
 
 class RLM:
@@ -78,6 +85,9 @@ class RLM:
         sub_sampling_args: dict[str, Any] | None = None,
         orchestrator: bool = True,
         user_prologue: str | None = None,
+        stream: bool = False,
+        on_token: Callable[[str], None] | None = None,
+        experimental_spec_ptc: bool = False,
     ):
         """
         Args:
@@ -112,6 +122,12 @@ class RLM:
             on_subcall_complete: Callback fired when a child RLM completes. Args: (depth, model, duration, error_or_none).
             on_iteration_start: Callback fired when an iteration starts. Args: (depth, iteration_num).
             on_iteration_complete: Callback fired when an iteration completes. Args: (depth, iteration_num, duration).
+            stream: If True, receive root-model text as it arrives. Without streaming support,
+                receive the full response at once.
+            on_token: Called with each piece of root-model text (possibly multiple tokens).
+                Implies stream=True.
+            experimental_spec_ptc: Experimental speculative LM/recursive tool calls in LocalREPL.
+                Defaults to False; requires Python 3.12+, the spec-ptc extra, and real streaming.
         """
         # Sampling args plumbed into backend_kwargs / other_backend_kwargs
         # before the clients are constructed, so they reach the chat-completions
@@ -181,6 +197,15 @@ class RLM:
         self.logger = logger
         self.verbose = VerbosePrinter(enabled=verbose)
 
+        if experimental_spec_ptc:
+            from rlm.environments.speculative_repl import validate_spec_ptc
+
+            validate_spec_ptc(environment)
+        self.experimental_spec_ptc = experimental_spec_ptc
+        self.stream = stream or on_token is not None or experimental_spec_ptc
+        self.on_token = on_token
+        self._warned_no_streaming = False
+
         # Event callbacks for live tree display
         self.on_subcall_start = on_subcall_start
         self.on_subcall_complete = on_subcall_complete
@@ -188,6 +213,7 @@ class RLM:
         self.on_iteration_complete = on_iteration_complete
 
         # Tracking (cumulative across all calls including children)
+        self._last_completion_usage: UsageSummary = UsageSummary(model_usage_summaries={})
         self._cumulative_cost: float = 0.0
         self._consecutive_errors: int = 0
         self._last_error: str | None = None
@@ -222,6 +248,21 @@ class RLM:
                 self.logger.log_metadata(metadata)
             self.verbose.print_metadata(metadata)
 
+    def _warn_if_streaming_unavailable(self, client: BaseLM) -> None:
+        """Warn once when the client must return the full response at once."""
+        if not self.stream or getattr(client, "supports_streaming", False):
+            return
+        if self._warned_no_streaming:
+            return
+        self._warned_no_streaming = True
+        warnings.warn(
+            f"stream=True but the '{self.backend}' client does not support streaming. "
+            "The full response will arrive at once. Streaming-capable backends: openai, vllm, "
+            "openrouter, vercel, anthropic, azure_openai, gemini.",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
     @contextmanager
     def _spawn_completion_context(self, prompt: str | dict[str, Any]):
         """
@@ -232,6 +273,9 @@ class RLM:
         """
         # Create client and wrap in handler
         client: BaseLM = get_client(self.backend, self.backend_kwargs)
+        if self.experimental_spec_ptc and not client.supports_streaming:
+            raise ValueError("experimental_spec_ptc requires a streaming-capable LM client")
+        self._warn_if_streaming_unavailable(client)
 
         # Create other_backend_client if provided (for depth=1 routing)
         other_backend_client: BaseLM | None = None
@@ -284,18 +328,33 @@ class RLM:
                 env_kwargs["custom_sub_tools"] = self.custom_sub_tools
             if self.compaction and self.environment_type in ("local", "docker"):
                 env_kwargs["compaction"] = True
+            if self.experimental_spec_ptc:
+                env_kwargs["experimental_spec_ptc"] = True
             env_kwargs["max_concurrent_subcalls"] = self.max_concurrent_subcalls
-            environment: BaseEnv = get_environment(self.environment_type, env_kwargs)
+            try:
+                environment: BaseEnv = get_environment(self.environment_type, env_kwargs)
+            except BaseException:
+                # Optional adapters can reject configuration after the handler starts.
+                lm_handler.stop()
+                raise
 
             if self.persistent:
                 self._persistent_env = environment
 
+        if self.experimental_spec_ptc:
+            lm_handler.additional_usage = cast(
+                "SpeculativeLocalREPL", environment
+            ).recursive_usage_summary
         try:
             yield lm_handler, environment
         finally:
-            lm_handler.stop()
-            if not self.persistent and hasattr(environment, "cleanup"):
-                environment.cleanup()
+            try:
+                if self.experimental_spec_ptc:
+                    self._last_completion_usage = lm_handler.get_usage_summary()
+            finally:
+                lm_handler.stop()
+                if not self.persistent and hasattr(environment, "cleanup"):
+                    environment.cleanup()
 
     def _setup_prompt(
         self,
@@ -337,7 +396,7 @@ class RLM:
             root_prompt: We allow the RLM's root LM to see a (small) prompt that the user specifies. A common example of this
             is if the user is asking the RLM to answer a question, we can pass the question as the root prompt.
         Returns:
-            A final answer as a string.
+            An RLMChatCompletion containing the final answer, usage, and execution time.
         """
         time_start = time.perf_counter()
         self._completion_start_time = time_start
@@ -348,7 +407,7 @@ class RLM:
         self._best_partial_answer = None
         # If we're at max depth, the RLM is an LM, so we fallback to the regular LM.
         if self.depth >= self.max_depth:
-            return self._fallback_answer(prompt)
+            return self._fallback_answer(prompt, root_prompt=root_prompt)
 
         if self.logger:
             self.logger.clear_iterations()
@@ -643,6 +702,36 @@ class RLM:
         ]
         return new_history
 
+    def _get_response(
+        self,
+        prompt: str | dict[str, Any],
+        lm_handler: LMHandler,
+        speculation: "StreamTurn | None" = None,
+    ) -> str:
+        """Return the full response, forwarding streamed text as it arrives."""
+        if not self.stream:
+            return lm_handler.completion(prompt)
+
+        parts: list[str] = []
+        stream = lm_handler.stream_completion(prompt)
+        try:
+            for delta in stream:
+                parts.append(delta)
+                if speculation is not None:
+                    speculation.feed(delta)
+                if self.on_token is not None:
+                    try:
+                        self.on_token(delta)
+                    except Exception:
+                        pass  # Don't let callback errors break execution
+        finally:
+            close = getattr(stream, "close", None)
+            if close is not None:
+                close()
+        if speculation is not None:
+            speculation.end(timeout=0)
+        return "".join(parts)
+
     def _completion_turn(
         self,
         prompt: str | dict[str, Any],
@@ -654,14 +743,19 @@ class RLM:
         and code execution + tool execution.
         """
         iter_start = time.perf_counter()
-        response = lm_handler.completion(prompt)
-        code_block_strs = find_code_blocks(response)
-        code_blocks = []
+        turn = (
+            cast("SpeculativeLocalREPL", environment).speculation_turn()
+            if self.experimental_spec_ptc
+            else nullcontext()
+        )
+        with turn as speculation:
+            response = self._get_response(prompt, lm_handler, speculation)
+            code_block_strs = find_code_blocks(response)
+            code_blocks = []
 
-        for code_block_str in code_block_strs:
-            code_result: REPLResult = environment.execute_code(code_block_str)
-            code_blocks.append(CodeBlock(code=code_block_str, result=code_result))
-
+            for code_block_str in code_block_strs:
+                code_result: REPLResult = environment.execute_code(code_block_str)
+                code_blocks.append(CodeBlock(code=code_block_str, result=code_result))
         iteration_time = time.perf_counter() - iter_start
         return RLMIteration(
             prompt=prompt,
@@ -695,15 +789,29 @@ class RLM:
 
         return response
 
-    def _fallback_answer(self, message: str | dict[str, Any]) -> str:
+    def _fallback_answer(
+        self, message: str | dict[str, Any], root_prompt: str | None = None
+    ) -> RLMChatCompletion:
         """
         Fallback behavior if the RLM is actually at max depth, and should be treated as an LM.
         """
+        start_time = time.perf_counter()
         client: BaseLM = get_client(self.backend, self.backend_kwargs)
-        response = client.completion(message)
-        return response
+        prompt = format_rlm_query(root_prompt, message) if root_prompt is not None else message
+        response = client.completion(prompt)
+        return RLMChatCompletion(
+            root_model=client.model_name,
+            prompt=message,
+            response=response,
+            usage_summary=UsageSummary(
+                model_usage_summaries={client.model_name: client.get_last_usage()}
+            ),
+            execution_time=time.perf_counter() - start_time,
+        )
 
-    def _subcall(self, prompt: str, model: str | None = None) -> RLMChatCompletion:
+    def _subcall(
+        self, instruction: str, context: str | list | dict, model: str | None = None
+    ) -> RLMChatCompletion:
         """
         Handle a subcall from the environment, potentially spawning a child RLM.
 
@@ -712,7 +820,8 @@ class RLM:
         it falls back to a plain LM completion.
 
         Args:
-            prompt: The prompt to process.
+            instruction: The task to put in the child's model messages.
+            context: Data to store in the child's REPL.
             model: Optional model name. If specified, the child RLM will use this model
                 instead of inheriting the parent's default backend.
 
@@ -734,19 +843,22 @@ class RLM:
         if next_depth >= self.max_depth:
             # Use other_backend if available, otherwise use main backend
             if self.other_backends and self.other_backend_kwargs:
-                client = get_client(self.other_backends[0], self.other_backend_kwargs[0])
+                leaf_kwargs = self.other_backend_kwargs[0].copy()
+                if model is not None:
+                    leaf_kwargs["model_name"] = model
+                client = get_client(self.other_backends[0], leaf_kwargs)
             else:
                 client = get_client(self.backend, child_backend_kwargs or {})
             root_model = model or client.model_name
             start_time = time.perf_counter()
             try:
-                response = client.completion(prompt)
+                response = client.completion(format_rlm_query(instruction, context))
                 end_time = time.perf_counter()
                 model_usage = client.get_last_usage()
                 usage_summary = UsageSummary(model_usage_summaries={root_model: model_usage})
                 return RLMChatCompletion(
                     root_model=root_model,
-                    prompt=prompt,
+                    prompt=context,
                     response=response,
                     usage_summary=usage_summary,
                     execution_time=end_time - start_time,
@@ -755,7 +867,7 @@ class RLM:
                 end_time = time.perf_counter()
                 return RLMChatCompletion(
                     root_model=root_model,
-                    prompt=prompt,
+                    prompt=context,
                     response=f"Error: LM query failed at max depth - {e}",
                     usage_summary=UsageSummary(model_usage_summaries={}),
                     execution_time=end_time - start_time,
@@ -768,7 +880,7 @@ class RLM:
             if remaining_budget <= 0:
                 return RLMChatCompletion(
                     root_model=resolved_model,
-                    prompt=prompt,
+                    prompt=context,
                     response=(
                         "Error: Budget exhausted "
                         f"(spent ${self._cumulative_cost:.6f} of ${self.max_budget:.6f})"
@@ -785,14 +897,14 @@ class RLM:
             if remaining_timeout <= 0:
                 return RLMChatCompletion(
                     root_model=resolved_model,
-                    prompt=prompt,
+                    prompt=context,
                     response=f"Error: Timeout exhausted ({elapsed:.1f}s of {self.max_timeout:.1f}s)",
                     usage_summary=UsageSummary(model_usage_summaries={}),
                     execution_time=0.0,
                 )
 
         # Resolve the model name for callbacks
-        prompt_preview = prompt[:80] if len(prompt) > 80 else prompt
+        prompt_preview = instruction[:80]
 
         # Fire subcall start callback
         if self.on_subcall_start:
@@ -818,6 +930,7 @@ class RLM:
             max_tokens=self.max_tokens,
             max_errors=self.max_errors,
             custom_system_prompt=self.system_prompt,
+            orchestrator=self.orchestrator,
             other_backends=self.other_backends,
             other_backend_kwargs=self.other_backend_kwargs,
             # Give child its own logger so its trajectory is captured in metadata
@@ -828,12 +941,15 @@ class RLM:
             custom_sub_tools=self.custom_sub_tools,
             # Propagate concurrency settings to children
             max_concurrent_subcalls=self.max_concurrent_subcalls,
+            # Keep concurrent children's text out of the root callback.
+            stream=self.stream,
+            experimental_spec_ptc=self.experimental_spec_ptc,
             # Propagate callbacks to children for nested tracking
             on_subcall_start=self.on_subcall_start,
             on_subcall_complete=self.on_subcall_complete,
         )
         try:
-            result = child.completion(prompt, root_prompt=None)
+            result = child.completion(context, root_prompt=instruction)
             # Track child's cost in parent's cumulative cost
             if result.usage_summary and result.usage_summary.total_cost:
                 self._cumulative_cost += result.usage_summary.total_cost
@@ -844,18 +960,22 @@ class RLM:
             error_msg = f"Budget exceeded - {e}"
             return RLMChatCompletion(
                 root_model=resolved_model,
-                prompt=prompt,
+                prompt=context,
                 response=f"Error: Child RLM budget exceeded - {e}",
-                usage_summary=UsageSummary(model_usage_summaries={}),
+                usage_summary=child._last_completion_usage
+                if self.experimental_spec_ptc
+                else UsageSummary(model_usage_summaries={}),
                 execution_time=time.perf_counter() - subcall_start,
             )
         except Exception as e:
             error_msg = str(e)
             return RLMChatCompletion(
                 root_model=resolved_model,
-                prompt=prompt,
+                prompt=context,
                 response=f"Error: Child RLM completion failed - {e}",
-                usage_summary=UsageSummary(model_usage_summaries={}),
+                usage_summary=child._last_completion_usage
+                if self.experimental_spec_ptc
+                else UsageSummary(model_usage_summaries={}),
                 execution_time=time.perf_counter() - subcall_start,
             )
         finally:

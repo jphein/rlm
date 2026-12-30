@@ -21,6 +21,12 @@ from rlm.environments.base_env import (
     extract_tool_value,
     validate_custom_tools,
 )
+from rlm.environments.local_execution import (
+    local_execution,
+    releases_execution,
+    serialized_execution,
+)
+from rlm.utils.prompts import format_rlm_query
 
 
 class _AnswerDict(dict):
@@ -157,7 +163,7 @@ class LocalREPL(NonIsolatedEnv):
         setup_code: str | None = None,
         persistent: bool = False,
         depth: int = 1,
-        subcall_fn: Callable[[str, str | None], RLMChatCompletion] | None = None,
+        subcall_fn: Callable[[str, str | list | dict, str | None], RLMChatCompletion] | None = None,
         custom_tools: dict[str, Any] | None = None,
         custom_sub_tools: dict[str, Any] | None = None,
         compaction: bool = False,
@@ -176,6 +182,7 @@ class LocalREPL(NonIsolatedEnv):
         self.original_cwd = os.getcwd()
         self.temp_dir = tempfile.mkdtemp(prefix=f"repl_env_{uuid.uuid4()}_")
         self._lock = threading.Lock()
+        self._execution_lock = threading.Lock()
         self._context_count: int = 0
         self._history_count: int = 0
         self.compaction = compaction
@@ -255,6 +262,7 @@ class LocalREPL(NonIsolatedEnv):
             return "No variables created yet. Use ```repl``` blocks to create variables."
         return f"Available variables: {available}"
 
+    @releases_execution
     def _llm_query(self, prompt: str, model: str | None = None) -> str:
         """Query the LM with a single plain completion (no REPL, no recursion).
 
@@ -279,6 +287,7 @@ class LocalREPL(NonIsolatedEnv):
         except Exception as e:
             return f"Error: LM query failed - {e}"
 
+    @releases_execution
     def _llm_query_batched(self, prompts: list[str], model: str | None = None) -> list[str]:
         """Query the LM with multiple prompts concurrently (no REPL, no recursion).
 
@@ -310,7 +319,10 @@ class LocalREPL(NonIsolatedEnv):
         except Exception as e:
             return [f"Error: LM query failed - {e}"] * len(prompts)
 
-    def _rlm_query(self, prompt: str, model: str | None = None) -> str:
+    @releases_execution
+    def _rlm_query(
+        self, instruction: str, context: str | list | dict, model: str | None = None
+    ) -> str:
         """Spawn a recursive RLM sub-call for deeper thinking on a subtask.
 
         When a subcall callback is available (max_depth > 1), this spawns a child
@@ -318,60 +330,64 @@ class LocalREPL(NonIsolatedEnv):
         Falls back to a plain llm_query if no recursive capability is configured.
 
         Args:
-            prompt: The prompt to send to the child RLM.
+            instruction: The task to put in the child's model messages.
+            context: Data to store in the child's REPL.
             model: Optional model name override for the child.
         """
         if self.subcall_fn is not None:
             try:
-                completion = self.subcall_fn(prompt, model)
+                completion = self.subcall_fn(instruction, context, model)
                 self._pending_llm_calls.append(completion)
                 return completion.response
             except Exception as e:
                 return f"Error: RLM query failed - {e}"
 
         # Fall back to plain LM call if no recursive capability
-        return self._llm_query(prompt, model)
+        return self._llm_query(format_rlm_query(instruction, context), model)
 
-    def _rlm_query_batched(self, prompts: list[str], model: str | None = None) -> list[str]:
-        """Spawn recursive RLM sub-calls for multiple prompts in parallel.
+    @releases_execution
+    def _rlm_query_batched(
+        self, queries: list[tuple[str, str | list | dict]], model: str | None = None
+    ) -> list[str]:
+        """Spawn recursive RLM sub-calls for multiple queries in parallel.
 
-        Each prompt gets its own child RLM for deeper thinking. When multiple
-        prompts are provided, subcalls run concurrently using a thread pool
+        Each query gets its own child RLM for deeper thinking. When multiple
+        queries are provided, subcalls run concurrently using a thread pool
         (bounded by max_concurrent_subcalls) since they are independent and
-        I/O-bound. Results are returned in the same order as input prompts.
+        I/O-bound. Results are returned in the same order as input queries.
 
         Falls back to llm_query_batched if no recursive capability is configured.
 
         Args:
-            prompts: List of prompts for child RLMs.
+            queries: List of (instruction, context) pairs for child RLMs.
             model: Optional model name override for the children.
 
         Returns:
-            List of responses in the same order as input prompts.
+            List of responses in the same order as input queries.
         """
         if self.subcall_fn is not None:
-            # For 0 or 1 prompts, no need for thread pool overhead
-            if len(prompts) <= 1:
+            # For 0 or 1 queries, no need for thread pool overhead
+            if len(queries) <= 1:
                 results = []
-                for prompt in prompts:
+                for query in queries:
                     try:
-                        completion = self.subcall_fn(prompt, model)
+                        completion = self.subcall_fn(*query, model)
                         self._pending_llm_calls.append(completion)
                         results.append(completion.response)
                     except Exception as e:
                         results.append(f"Error: RLM query failed - {e}")
                 return results
 
-            # Parallel execution for multiple prompts
-            max_workers = min(self.max_concurrent_subcalls, len(prompts))
+            # Parallel execution for multiple queries
+            max_workers = min(self.max_concurrent_subcalls, len(queries))
             # Pre-allocate result slots to preserve ordering
-            results: list[str] = [""] * len(prompts)
+            results: list[str] = [""] * len(queries)
             completions: list[tuple[int, RLMChatCompletion]] = []
             lock = threading.Lock()
 
-            def _run_subcall(index: int, prompt: str) -> None:
+            def _run_subcall(index: int, query: tuple[str, str | list | dict]) -> None:
                 try:
-                    completion = self.subcall_fn(prompt, model)
+                    completion = self.subcall_fn(*query, model)
                     with lock:
                         completions.append((index, completion))
                     results[index] = completion.response
@@ -380,13 +396,13 @@ class LocalREPL(NonIsolatedEnv):
 
             with ThreadPoolExecutor(max_workers=max_workers) as executor:
                 futures = [
-                    executor.submit(_run_subcall, i, prompt) for i, prompt in enumerate(prompts)
+                    executor.submit(_run_subcall, i, query) for i, query in enumerate(queries)
                 ]
                 # Wait for all futures to complete; exceptions are captured inside _run_subcall
                 for future in as_completed(futures):
                     future.result()  # Re-raises unexpected executor errors
 
-            # Append completions in original prompt order for deterministic metadata
+            # Append completions in original query order for deterministic metadata
             completions.sort(key=lambda x: x[0])
             for _, completion in completions:
                 self._pending_llm_calls.append(completion)
@@ -394,7 +410,7 @@ class LocalREPL(NonIsolatedEnv):
             return results
 
         # Fall back to plain batched LM call if no recursive capability
-        return self._llm_query_batched(prompts, model)
+        return self._llm_query_batched([format_rlm_query(*query) for query in queries], model)
 
     def load_context(self, context_payload: dict | list | str):
         """Load context into the environment as context_0 (and 'context' alias)."""
@@ -544,6 +560,7 @@ class LocalREPL(NonIsolatedEnv):
             elif name == "history" and self.compaction:
                 self.locals["history"] = self._compaction_history
 
+    @serialized_execution
     def execute_code(self, code: str) -> REPLResult:
         """Execute code in the persistent namespace and return result."""
         start_time = time.perf_counter()
@@ -551,7 +568,11 @@ class LocalREPL(NonIsolatedEnv):
         # Clear pending LLM calls from previous execution
         self._pending_llm_calls = []
 
-        with self._capture_output() as (stdout_buf, stderr_buf), self._temp_cwd():
+        with (
+            local_execution(),
+            self._capture_output() as (stdout_buf, stderr_buf),
+            self._temp_cwd(),
+        ):
             try:
                 combined = {**self.globals, **self.locals}
                 exec(code, combined, combined)

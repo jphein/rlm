@@ -1,3 +1,4 @@
+import json
 import textwrap
 from typing import Any
 
@@ -14,7 +15,7 @@ The REPL environment is initialized with:
 2. A `llm_query(prompt, model=None)` function that makes a single LLM completion call (no REPL, no iteration). Fast and lightweight -- use this for simple extraction, summarization, or Q&A over a chunk of text. The sub-LLM can handle around 500K chars.
 3. A `llm_query_batched(prompts, model=None)` function that runs multiple `llm_query` calls concurrently: returns `List[str]` in the same order as input prompts. Much faster than sequential `llm_query` calls for independent queries.
 4. A `rlm_query(prompt, model=None)` function that spawns a **recursive RLM sub-call** for deeper thinking subtasks. The child gets its own REPL environment and can reason iteratively over the prompt, just like you. Use this when a subtask requires multi-step reasoning, code execution, or its own iterative problem-solving -- not just a simple one-shot answer. Falls back to `llm_query` if recursion is not available.
-5. A `rlm_query_batched(prompts, model=None)` function that spawns multiple recursive RLM sub-calls. Each prompt gets its own child RLM. Falls back to `llm_query_batched` if recursion is not available.
+5. A `rlm_query_batched(queries, model=None)` function that takes a list of `(instruction, context)` pairs and spawns a child RLM for each pair. Falls back to `llm_query_batched` if recursion is not available.
 6. A `SHOW_VARS()` function that returns all variables you have created in the REPL. Use this to check what variables exist.
 7. The ability to use `print()` statements to view the output of your REPL code and continue your reasoning.
 8. An `answer` dict (`{{"content": "", "ready": False}}`) that you use to submit your final answer. See "Submitting your final answer" below.
@@ -52,12 +53,13 @@ print(answer)
 As an example, suppose you're trying to answer a question about a book. You can iteratively chunk the context section by section, query an LLM on that chunk, and track relevant information in a buffer.
 ```repl
 query = "In Harry Potter and the Sorcerer's Stone, did Gryffindor win the House Cup because they led?"
+buffer = "nothing yet"
 for i, section in enumerate(context):
     if i == len(context) - 1:
-        buffer = llm_query(f"You are on the last section of the book. So far you know that: {{buffers}}. Gather from this last section to answer {{query}}. Here is the section: {{section}}")
+        buffer = llm_query(f"You are on the last section of the book. So far you know that: {{buffer}}. Gather from this last section to answer {{query}}. Here is the section: {{section}}")
         print(f"Based on reading iteratively through the book, the answer is: {{buffer}}")
     else:
-        buffer = llm_query(f"You are iteratively looking through a book, and are on section {{i}} of {{len(context)}}. Gather information to help answer {{query}}. Here is the section: {{section}}")
+        buffer = llm_query(f"You are iteratively looking through a book, and are on section {{i}} of {{len(context)}}. So far you know that: {{buffer}}. Gather information to help answer {{query}}. Here is the section: {{section}}")
         print(f"After section {{i}} of {{len(context)}}, you have tracked: {{buffer}}")
 ```
 
@@ -130,7 +132,8 @@ To use the REPL, you need to write code in ```repl``` blocks; the REPL persists 
 - `context`: the important, potentially very long information related to the prompt (typically `str` or `list[str]`).
 - `llm_query(prompt: str, model: str | None = None) -> str`: a single sub-LLM completion. Use for extraction, summarization, or Q&A over a chunk of text. Sub-LLM context window ≈ 500K chars.
 - `llm_query_batched(prompts: list[str], model=None) -> list[str]`: concurrently call several LLM calls in parallel over a list of prompts; same order out as in.
-- `rlm_query(prompt, model=None)` / `rlm_query_batched(prompts, model=None)`: recursive RLM sub-calls. Fall back to `llm_query` / `llm_query_batched` when recursion is disabled.
+- `rlm_query(instruction, context, model=None) -> str`: recursive RLM sub-call with its own REPL and iteration. The instruction goes directly into the child's model messages; context is stored in its REPL as `context`. Pass a focused instruction and the relevant data separately, e.g. `rlm_query("Identify the trend; return up, down, or stable", context=data)`.
+- `rlm_query_batched(queries, model=None) -> list[str]`: `queries` is a list of `(instruction, context)` pairs, e.g. `[("Summarize", doc_a), ("Extract dates", doc_b)]`. Run these concurrently, each with its own child REPL; results preserve input order. Both recursive helpers fall back to plain LM calls containing the instruction and context at the depth limit.
 - `SHOW_VARS() -> str`: list every variable currently in the REPL.
 - `answer`: dict initialized to `{{"content": "", "ready": False}}`. To submit, set `answer["content"]` to the final answer and `answer["ready"] = True` inside a ```repl``` block.
 {custom_tools_section}
@@ -172,7 +175,7 @@ ORCHESTRATOR_ADDENDUM = "\n\n".join(
             "the small results back in the REPL."
         ),
         (
-            "Sub-LLMs have no REPL; they only see the prompt and the `context` slice you pass "
+            "Plain sub-LLMs called via `llm_query` have no REPL; they only see the prompt and the `context` slice you pass "
             "them. Hand them clean, focused inputs and ask for terse, structured outputs you "
             "can manipulate programmatically."
         ),
@@ -283,3 +286,9 @@ def build_user_prompt(
                 f"(history_0 through history_{history_count - 1})."
             )
     return {"role": "user", "content": prompt}
+
+
+def format_rlm_query(instruction: str, context: str | list | dict) -> str:
+    """Include both inputs when recursion falls back to a plain LM call."""
+    payload = context if isinstance(context, str) else json.dumps(context)
+    return f"{instruction}\n\nContext:\n{payload}"
